@@ -6,20 +6,10 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 
 /**
- * The AI half of the risk gate (Settings "AI 안전 검사"), judged inline: the model that acts says, in the same call,
- * what a tap, long press, typing or swipe on another app's control will really do (the [PROPS] arguments; it sees
- * the screenshot and the whole task, so no second model call runs before the action). [RiskCombine] merges that with
- * RiskGuard's keywords: the declaration can add risk (a Toss "보내기", an amount dialog's "확인", a button in a
- * language the keywords miss) and clear a weak keyword hit ("Your Orders", 게시판), never a strong one, and it never
- * authorizes a send (user_authorized is checked as before). Leaving risk out declares the step harmless.
+ * The AI half of the risk gate. The model may add risk based on the visible action, but it must never
+ * downgrade a deterministic RiskGuard match. It never authorizes a send.
  */
 object RiskJudge {
-    /**
-     * What the action will do. [category] null is NONE; [effect] is one short sentence for the card. For a DELETE:
-     * [requested] the target is what the user's own request names, [bulk] it deletes more than that (many items,
-     * everything), [irreversible] it cannot be undone (permanent delete, empty trash, uninstall, reset, a whole
-     * history or album). A DELETE skips its card only when requested and neither of the others (see ToolExecutor).
-     */
     data class Judgment(
         val category: RiskCategory?,
         val effect: String?,
@@ -29,14 +19,9 @@ object RiskJudge {
     )
 
     private const val EFFECT_CHARS = 80
-
-    /** Tools judged: those that touch or type into a control. Everything else carries no risk arguments. */
     val JUDGED_TOOLS = setOf("tap", "long_press", "type_text", "swipe", "rotate", "two_finger_swipe")
-
-    /** Our own app: its controls are the user's own chat and cards, never judged. */
     const val OWN_PACKAGE = "com.phoneuse"
 
-    /** Whether [tool] on an app of [packageName] is judged. */
     fun judges(tool: String, packageName: String?): Boolean =
         tool in JUDGED_TOOLS && packageName != OWN_PACKAGE && packageName?.startsWith("$OWN_PACKAGE.") != true
 
@@ -45,10 +30,6 @@ object RiskJudge {
         "send" to RiskCategory.SEND, "change" to RiskCategory.CHANGE,
     )
 
-    /**
-     * The model's declaration in a call's [args]. No risk (or an unknown one) is NONE. A delete without
-     * delete_scope is read the cautious way: not requested, bulk and irreversible.
-     */
     fun fromArgs(args: JsonObject): Judgment {
         fun str(name: String) = (args[name] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()?.lowercase()
         val category = str("risk")?.let { CATEGORIES[it] }
@@ -57,11 +38,11 @@ object RiskJudge {
         val scope = str("delete_scope")
         return Judgment(
             category, effect?.takeIf { category != null },
-            requested = scope == "requested_one", bulk = scope == null || scope == "bulk", irreversible = scope == null || scope == "permanent",
+            requested = scope == "requested_one", bulk = scope == null || scope == "bulk",
+            irreversible = scope == null || scope == "permanent",
         )
     }
 
-    /** The arguments every judged tool takes. Part of the prompt (see ToolSpecsPinTest). */
     val PROPS = mapOf(
         "risk" to enumProp(
             "Set when this step does more than open, read, navigate, search, select, decline or type an unsent draft; " +
@@ -80,7 +61,6 @@ object RiskJudge {
         ),
     )
 
-    /** The system prompt's rule for [PROPS]. */
     const val PROMPT =
         "- On tap, long_press, type_text, swipe, rotate and two_finger_swipe in other apps, set risk (with effect) when the step pays, sends, " +
             "deletes, touches security or changes a setting, judged from the screen and screenshot: a generic 확인/OK/다음 " +
@@ -91,26 +71,18 @@ object RiskJudge {
 }
 
 /**
- * Merges RiskGuard's keyword match with the model's inline judgment into the category the gate confirms (null: no card).
- * - No judgment (setting off, a tool or app not judged): the keywords alone.
- * - A strong keyword match always stands; the judgment can only raise it to a more severe category.
- * - A weak keyword match is the judgment's call: its NONE clears it, a category of its own replaces it unless less severe.
- * - No keyword match: the judgment's category.
- * The judgment's CHANGE never asks on its own (an ordinary toggle the user asked for); it only clears a weak hit.
+ * Combines deterministic keyword matches and the model's judgment.
+ * Deterministic matches are never cleared or downgraded by model output; AI can only add a higher risk.
  * Severity: MONEY > SECURITY > DELETE > SEND > CHANGE.
  */
 object RiskCombine {
     fun combine(static: RiskMatch?, ai: RiskJudge.Judgment?): RiskCategory? {
-        if (ai == null) return static?.category
-        val judged = ai.category?.takeIf { it != RiskCategory.CHANGE }
-        return when {
-            static == null -> judged
-            static.strong -> severer(static.category, judged)
-            else -> judged?.let { severer(static.category, it) }
-        }
+        val deterministic = static?.category
+        val judged = ai?.category
+        if (deterministic == null) return judged?.takeIf { it != RiskCategory.CHANGE }
+        if (judged == null || judged == RiskCategory.CHANGE) return deterministic
+        return if (rank(judged) > rank(deterministic)) judged else deterministic
     }
-
-    private fun severer(a: RiskCategory, b: RiskCategory?): RiskCategory = if (b != null && rank(b) > rank(a)) b else a
 
     internal fun rank(c: RiskCategory): Int = when (c) {
         RiskCategory.MONEY -> 4
